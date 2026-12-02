@@ -296,7 +296,9 @@ fn request_body(request: &ModelRequest, reasoning: ReasoningRequest) -> Value {
 
 fn message_json(message: &Message) -> Value {
     match message {
-        Message::User(text) => json!({ "role": "user", "content": text.as_str() }),
+        Message::User(message) => {
+            json!({ "role": "user", "content": message.model_content() })
+        }
         Message::Assistant {
             reasoning,
             text,
@@ -402,7 +404,7 @@ mod tests {
                 model: ModelId::new("bonsai-2-9b").unwrap(),
                 system: SystemPrompt::new("be brief"),
                 messages: vec![
-                    Message::User(UserText::parse("read a").unwrap()),
+                    Message::User(UserText::parse("read a").unwrap().into()),
                     Message::Assistant {
                         reasoning: None,
                         text: String::new(),
@@ -438,7 +440,7 @@ mod tests {
                 model: ModelId::new("bonsai-2-9b").unwrap(),
                 system: SystemPrompt::new("be brief"),
                 messages: vec![
-                    Message::User(UserText::parse("hi").unwrap()),
+                    Message::User(UserText::parse("hi").unwrap().into()),
                     Message::Assistant {
                         reasoning: Some(Reasoning::new("greet back").unwrap()),
                         text: "Hello!".to_owned(),

@@ -16,7 +16,7 @@ use gpui_kit::{
     px, size,
 };
 use harness_core::{
-    FsTools, ModelProvider, WorkspaceFiles,
+    FsTools, ModelProvider, WorkspaceFiles, WorkspaceSkills,
     model::{fake::FakeProvider, openai::OpenAiProvider},
 };
 
@@ -54,6 +54,7 @@ fn launch(config: AppConfig) -> anyhow::Result<Launch> {
     };
     let tools = FsTools::new(&workspace)?;
     let files = Box::new(WorkspaceFiles::new(&tools));
+    let skills = Box::new(WorkspaceSkills::new(&tools));
     let provider: Box<dyn ModelProvider> = match config.provider {
         ProviderChoice::Fake => Box::new(FakeProvider::echo().chunk_delay(FAKE_CHUNK_DELAY)),
         ProviderChoice::OpenAi(openai) => Box::new(OpenAiProvider::new(openai)),
@@ -63,6 +64,7 @@ fn launch(config: AppConfig) -> anyhow::Result<Launch> {
         provider,
         tools,
         files,
+        skills,
         provider_label,
     })
 }

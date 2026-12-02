@@ -22,7 +22,7 @@ mod contract {
         ModelRequest {
             model: ModelId::new(model).unwrap(),
             system: SystemPrompt::new("Reply in one short sentence."),
-            messages: vec![Message::User(UserText::parse(text).unwrap())],
+            messages: vec![Message::User(UserText::parse(text).unwrap().into())],
             tools: ToolSpec::builtin(),
         }
     }

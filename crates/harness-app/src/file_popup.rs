@@ -1,11 +1,52 @@
-//! State of the `@` file-mention popup above the composer.
+//! Shared state machine for composer completion popups.
 //!
 //! This is the UI's view of one mention: which token it is for, the ranked
 //! matches for that token's query, and which row is highlighted. It holds no
 //! GPUI types so its transitions can be tested directly; the chat view feeds
 //! it cursor changes and search results and renders what it holds.
 
-use harness_core::{FileMatch, FileMention, MentionEdit};
+use harness_core::{FileMatch, FileMention, MentionEdit, SkillMatch, SkillMention};
+
+pub(crate) trait PopupToken: Clone + PartialEq + Eq {
+    fn query(&self) -> &str;
+    fn start(&self) -> usize;
+}
+
+pub(crate) trait PopupMatch<T>: Clone + PartialEq + Eq {
+    fn accept(&self, token: &T) -> MentionEdit;
+}
+
+impl PopupToken for FileMention {
+    fn query(&self) -> &str {
+        self.query()
+    }
+
+    fn start(&self) -> usize {
+        self.start()
+    }
+}
+
+impl PopupMatch<FileMention> for FileMatch {
+    fn accept(&self, token: &FileMention) -> MentionEdit {
+        token.accept(self.path())
+    }
+}
+
+impl PopupToken for SkillMention {
+    fn query(&self) -> &str {
+        self.query()
+    }
+
+    fn start(&self) -> usize {
+        self.start()
+    }
+}
+
+impl PopupMatch<SkillMention> for SkillMatch {
+    fn accept(&self, token: &SkillMention) -> MentionEdit {
+        token.accept(self.skill().name())
+    }
+}
 
 /// Which way the highlighted row moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,7 +69,7 @@ pub(crate) enum Transition {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) enum FilePopup {
+pub(crate) enum CompletionPopup<T, M> {
     /// The cursor is not in an `@` token.
     #[default]
     Closed,
@@ -38,15 +79,19 @@ pub(crate) enum FilePopup {
     /// Showing matches for `mention`. `matches` may still be for the
     /// previous query until the new results arrive.
     Open {
-        mention: FileMention,
-        matches: Vec<FileMatch>,
+        mention: T,
+        matches: Vec<M>,
         selected: usize,
     },
 }
 
-impl FilePopup {
+impl<T, M> CompletionPopup<T, M>
+where
+    T: PopupToken,
+    M: PopupMatch<T>,
+{
     /// Follows the token under the cursor, if any.
-    pub(crate) fn on_mention(&mut self, next: Option<FileMention>) -> Transition {
+    pub(crate) fn on_mention(&mut self, next: Option<T>) -> Transition {
         let Some(next) = next else {
             return match std::mem::take(self) {
                 Self::Closed => Transition::Unchanged,
@@ -80,7 +125,7 @@ impl FilePopup {
 
     /// Shows `found` if it was computed for the current query. Returns
     /// whether anything changed.
-    pub(crate) fn on_matches(&mut self, query: &str, found: Vec<FileMatch>) -> bool {
+    pub(crate) fn on_matches(&mut self, query: &str, found: Vec<M>) -> bool {
         match self {
             Self::Open {
                 mention,
@@ -155,7 +200,7 @@ impl FilePopup {
         else {
             return None;
         };
-        let edit = mention.accept(matches.get(ix.unwrap_or(*selected))?.path());
+        let edit = matches.get(ix.unwrap_or(*selected))?.accept(mention);
         *self = Self::Closed;
         Some(edit)
     }
@@ -181,9 +226,12 @@ impl FilePopup {
     }
 }
 
+pub(crate) type FilePopup = CompletionPopup<FileMention, FileMatch>;
+pub(crate) type SkillPopup = CompletionPopup<SkillMention, SkillMatch>;
+
 #[cfg(test)]
 mod tests {
-    use harness_core::{WorkspacePath, match_files};
+    use harness_core::{Skill, SkillMention, WorkspacePath, match_files, match_skills};
 
     use super::*;
 
@@ -296,14 +344,14 @@ mod tests {
         popup.step(Step::Down);
         let edit = popup.accept(None).unwrap();
         assert_eq!(edit.range, 4..5);
-        assert_eq!(edit.text, "b.rs ");
+        assert_eq!(edit.text, "@b.rs ");
         assert_eq!(popup, FilePopup::Closed);
     }
 
     #[test]
     fn accept_clicked_row() {
         let mut popup = open_with_matches("@");
-        assert_eq!(popup.accept(Some(2)).unwrap().text, "c.rs ");
+        assert_eq!(popup.accept(Some(2)).unwrap().text, "@c.rs ");
     }
 
     #[test]
@@ -336,5 +384,16 @@ mod tests {
         popup.dismiss();
         assert_eq!(popup.on_mention(None), Transition::Closed);
         assert!(!popup.dismiss(), "nothing left to dismiss");
+    }
+
+    #[test]
+    fn same_state_machine_accepts_skill_matches() {
+        let skill = Skill::parse("review", "# review\nReview code.").unwrap();
+        let mention = SkillMention::at_cursor("/rev", 4).unwrap();
+        let mut popup = SkillPopup::Closed;
+        popup.on_mention(Some(mention));
+        popup.on_matches("rev", match_skills(&[skill], "rev", 8));
+        assert_eq!(popup.accept(None).unwrap().text, "/review ");
+        assert_eq!(popup, SkillPopup::Closed);
     }
 }

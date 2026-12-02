@@ -23,7 +23,7 @@ use std::{num::NonZeroU32, sync::Arc};
 pub use session::{Command, Session};
 
 use crate::{
-    conversation::{Message, Reasoning, SystemPrompt, UserText, request_history},
+    conversation::{Message, Reasoning, SystemPrompt, UserMessage, request_history},
     model::{
         ContextUsage, ModelChunk, ModelError, ModelInfo, ModelRequest, TokenUsage, estimate_tokens,
     },
@@ -105,7 +105,7 @@ enum Phase {
 #[derive(Debug)]
 pub enum Input {
     /// The user sent a message.
-    Submit(UserText),
+    Submit(UserMessage),
     /// The user picked another model.
     SelectModel(ModelInfo),
     /// The user asked to stop the current turn.
@@ -169,7 +169,7 @@ pub enum TurnFailure {
 #[derive(Debug, Clone)]
 pub enum AgentEvent {
     /// The user's message was accepted and a turn started.
-    UserMessage(UserText),
+    UserMessage(UserMessage),
     /// The model streamed more of its thinking trace. The first delta after
     /// any other event opens a new reasoning block.
     ReasoningDelta(String),
@@ -241,11 +241,12 @@ impl AgentLoop {
     /// # Examples
     ///
     /// ```
-    /// use harness_core::{AgentLoop, Effect, Input, ModelCatalog, Status, UserText};
+    /// use harness_core::{AgentLoop, Effect, Input, ModelCatalog, Status, UserMessage, UserText};
     ///
     /// let catalog: ModelCatalog = "fake=4096".parse()?;
     /// let mut agent = AgentLoop::new(catalog.default_model().clone());
-    /// let effects = agent.handle(Input::Submit(UserText::parse("hi")?))?;
+    /// let message = UserMessage::new(UserText::parse("hi")?, Vec::new());
+    /// let effects = agent.handle(Input::Submit(message))?;
     /// assert_eq!(agent.status(), Status::Inferring);
     /// assert!(effects.iter().any(|e| matches!(e, Effect::Infer(_))));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -332,10 +333,10 @@ impl AgentLoop {
         input: Input,
     ) -> (Phase, Result<Vec<Effect>, TransitionError>) {
         match (phase, input) {
-            (Phase::Idle, Input::Submit(text)) => {
-                self.messages.push(Message::User(text.clone()));
+            (Phase::Idle, Input::Submit(message)) => {
+                self.messages.push(Message::User(message.clone()));
                 let effects = vec![
-                    Effect::Emit(AgentEvent::UserMessage(text)),
+                    Effect::Emit(AgentEvent::UserMessage(message)),
                     Effect::Infer(self.request()),
                 ];
                 (Self::inferring(NonZeroU32::MIN), Ok(effects))
@@ -557,6 +558,7 @@ impl From<Command> for Input {
 mod tests {
     use super::*;
     use crate::{
+        conversation::UserText,
         model::{ContextWindow, ModelId},
         tool::{ToolArguments, ToolName},
     };
@@ -574,7 +576,7 @@ mod tests {
     }
 
     fn submit(text: &str) -> Input {
-        Input::Submit(UserText::parse(text).unwrap())
+        Input::Submit(UserText::parse(text).unwrap().into())
     }
 
     fn call(id: &str) -> ToolCall {

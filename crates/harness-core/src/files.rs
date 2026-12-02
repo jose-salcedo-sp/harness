@@ -23,7 +23,7 @@ use futures::future::BoxFuture;
 
 pub use fuzzy::{FileMatch, match_files};
 pub use memory::MemoryFileIndex;
-pub use mention::{FileMention, MentionEdit};
+pub use mention::{FileMention, FileToken, MentionEdit};
 pub use walk::{DEFAULT_FILE_LIMIT, WorkspaceFiles};
 
 /// A file's path relative to the workspace root, with `/` separators.

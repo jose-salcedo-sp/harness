@@ -32,6 +32,34 @@ pub struct MentionEdit {
     pub text: String,
 }
 
+/// A complete selected `@path` token in message text.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FileToken {
+    /// Byte range including `@`.
+    pub range: Range<usize>,
+    /// Workspace path without `@`.
+    pub path: WorkspacePath,
+}
+
+impl FileToken {
+    /// Finds complete valid file tokens in `text`.
+    pub fn parse(text: &str) -> Vec<Self> {
+        let mut offset = 0;
+        text.split_inclusive(char::is_whitespace)
+            .filter_map(move |piece| {
+                let trimmed = piece.trim_end_matches(char::is_whitespace);
+                let start = offset;
+                offset += piece.len();
+                let path = WorkspacePath::new(trimmed.strip_prefix('@')?).ok()?;
+                Some(Self {
+                    range: start..start + trimmed.len(),
+                    path,
+                })
+            })
+            .collect()
+    }
+}
+
 impl FileMention {
     /// Finds the mention token around byte offset `cursor` in `text`.
     ///
@@ -86,12 +114,12 @@ impl FileMention {
         self.range.start
     }
 
-    /// The edit that replaces the whole token with `path`.
+    /// The edit that replaces the whole token with `@path`.
     ///
     /// At the end of the text a space follows the path so the user can keep
     /// typing; before existing whitespace nothing is added.
     pub fn accept(&self, path: &WorkspacePath) -> MentionEdit {
-        let mut text = path.as_str().to_owned();
+        let mut text = format!("@{path}");
         match self.tail {
             Tail::EndOfText => text.push(' '),
             Tail::Whitespace => {}
@@ -194,7 +222,7 @@ mod tests {
         let text = "read @chat";
         let path = WorkspacePath::new("crates/harness-app/src/chat.rs").unwrap();
         let edit = at_end(text).unwrap().accept(&path);
-        assert_eq!(apply(text, &edit), "read crates/harness-app/src/chat.rs ");
+        assert_eq!(apply(text, &edit), "read @crates/harness-app/src/chat.rs ");
     }
 
     #[test]
@@ -202,6 +230,14 @@ mod tests {
         let text = "read @cha and summarize";
         let path = WorkspacePath::new("src/chat.rs").unwrap();
         let edit = FileMention::at_cursor(text, 8).unwrap().accept(&path);
-        assert_eq!(apply(text, &edit), "read src/chat.rs and summarize");
+        assert_eq!(apply(text, &edit), "read @src/chat.rs and summarize");
+    }
+
+    #[test]
+    fn token_parser_finds_selected_file_mentions() {
+        let tokens = FileToken::parse("read @src/lib.rs and mail me@example.com");
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].path.as_str(), "src/lib.rs");
+        assert_eq!(&"read @src/lib.rs"[tokens[0].range.clone()], "@src/lib.rs");
     }
 }

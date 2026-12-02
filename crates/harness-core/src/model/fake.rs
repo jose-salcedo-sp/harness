@@ -174,8 +174,8 @@ fn echo_reply(request: &ModelRequest) -> Vec<ModelChunk> {
             .map(Message::char_len)
             .sum::<usize>();
     let (reasoning, reply) = match request.messages.last() {
-        Some(Message::User(text)) => {
-            if let Some((path, contents)) = requested_write(text.as_str()) {
+        Some(Message::User(message)) => {
+            if let Some((path, contents)) = requested_write(message.text().as_str()) {
                 (
                     format!(
                         "The user wants `{path}` to hold the text they gave. write_file \
@@ -184,7 +184,7 @@ fn echo_reply(request: &ModelRequest) -> Vec<ModelChunk> {
                     ),
                     EchoReply::WriteFile { path, contents },
                 )
-            } else if let Some(path) = requested_path(text.as_str()) {
+            } else if let Some(path) = requested_path(message.text().as_str()) {
                 (
                     format!(
                         "The user wants to know what is in `{path}`. I can't answer from \
@@ -199,9 +199,10 @@ fn echo_reply(request: &ModelRequest) -> Vec<ModelChunk> {
                      back and explain how to try the file tools."
                         .to_owned(),
                     EchoReply::Text(format!(
-                        "You said: \"{text}\"\n\nI'm the offline fake provider, so I only \
+                        "You said: \"{}\"\n\nI'm the offline fake provider, so I only \
                          echo. Ask me to `read <path>` or `write <path> <text>` to watch the \
-                         loop call the read_file or write_file tool."
+                         loop call the read_file or write_file tool.",
+                        message.text()
                     )),
                 )
             }
@@ -337,7 +338,8 @@ fn requested_path(text: &str) -> Option<String> {
     let path = words
         .next()?
         .trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '?' | '!' | ',' | ';'))
-        .trim_end_matches('.');
+        .trim_end_matches('.')
+        .trim_start_matches('@');
     (!path.is_empty()).then(|| path.to_owned())
 }
 
@@ -391,7 +393,7 @@ mod tests {
         let chunks = collect(
             &FakeProvider::echo(),
             request(vec![Message::User(
-                UserText::parse("please read `Cargo.toml`?").unwrap(),
+                UserText::parse("please read `Cargo.toml`?").unwrap().into(),
             )]),
         );
         let call = chunks.iter().find_map(|chunk| match chunk {
@@ -416,7 +418,9 @@ mod tests {
         let chunks = collect(
             &FakeProvider::echo(),
             request(vec![Message::User(
-                UserText::parse("write `notes/todo.md` # Todo\\n- milk").unwrap(),
+                UserText::parse("write `notes/todo.md` # Todo\\n- milk")
+                    .unwrap()
+                    .into(),
             )]),
         );
         let call = tool_call(&chunks);
@@ -433,7 +437,7 @@ mod tests {
         let chunks = collect(
             &FakeProvider::echo(),
             request(vec![Message::User(
-                UserText::parse("how do I write tests?").unwrap(),
+                UserText::parse("how do I write tests?").unwrap().into(),
             )]),
         );
         assert!(
@@ -478,7 +482,9 @@ mod tests {
     fn echo_thinks_before_replying() {
         let chunks = collect(
             &FakeProvider::echo(),
-            request(vec![Message::User(UserText::parse("hello").unwrap())]),
+            request(vec![Message::User(
+                UserText::parse("hello").unwrap().into(),
+            )]),
         );
         let first_text = chunks
             .iter()
@@ -507,7 +513,7 @@ mod tests {
 
     #[test]
     fn paced_replies_yield_the_same_chunks() {
-        let messages = vec![Message::User(UserText::parse("hello").unwrap())];
+        let messages = vec![Message::User(UserText::parse("hello").unwrap().into())];
         let paced = FakeProvider::echo().chunk_delay(Duration::from_millis(1));
         assert_eq!(
             collect(&paced, request(messages.clone())),
@@ -518,7 +524,7 @@ mod tests {
     #[test]
     fn echo_is_deterministic() {
         let provider = FakeProvider::echo();
-        let messages = vec![Message::User(UserText::parse("hello").unwrap())];
+        let messages = vec![Message::User(UserText::parse("hello").unwrap().into())];
         assert_eq!(
             collect(&provider, request(messages.clone())),
             collect(&provider, request(messages))
