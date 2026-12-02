@@ -3,7 +3,10 @@
 
 use std::fmt;
 
-use crate::tool::{ToolCall, ToolCallId};
+use crate::{
+    skills::Skill,
+    tool::{ToolCall, ToolCallId},
+};
 
 /// Text the user submitted: trimmed and guaranteed non-empty.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -38,6 +41,60 @@ impl UserText {
 impl fmt::Display for UserText {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+/// A submitted message plus the workspace skills selected for this turn.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UserMessage {
+    text: UserText,
+    skills: Vec<Skill>,
+}
+
+impl UserMessage {
+    /// Combines visible user text with selected skills.
+    pub fn new(text: UserText, mut skills: Vec<Skill>) -> Self {
+        skills.sort_by(|left, right| left.name().cmp(right.name()));
+        skills.dedup_by(|left, right| left.name() == right.name());
+        Self { text, skills }
+    }
+
+    /// The text shown in the transcript.
+    pub fn text(&self) -> &UserText {
+        &self.text
+    }
+
+    /// Skills invoked for this turn.
+    pub fn skills(&self) -> &[Skill] {
+        &self.skills
+    }
+
+    /// Builds the user-role content sent to the model.
+    ///
+    /// Skill instructions are a user context block, rather than a system
+    /// message, because they are workspace content explicitly selected by the
+    /// user for one turn. This keeps their authority and lifetime aligned with
+    /// that user action and avoids silently changing the conversation-wide
+    /// system policy.
+    pub fn model_content(&self) -> String {
+        let mut content = self.text.as_str().to_owned();
+        for skill in &self.skills {
+            content.push_str("\n\n<invoked-skill name=\"");
+            content.push_str(skill.name().as_str());
+            content.push_str("\">\n");
+            content.push_str(skill.instructions());
+            if !skill.instructions().ends_with('\n') {
+                content.push('\n');
+            }
+            content.push_str("</invoked-skill>");
+        }
+        content
+    }
+}
+
+impl From<UserText> for UserMessage {
+    fn from(text: UserText) -> Self {
+        Self::new(text, Vec::new())
     }
 }
 
@@ -129,7 +186,7 @@ impl Reasoning {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
     /// A message the user typed.
-    User(UserText),
+    User(UserMessage),
     /// A model reply: streamed text plus any tools it asked to run.
     Assistant {
         /// What the model thought before replying, if it streamed any. See
@@ -153,7 +210,7 @@ impl Message {
     /// Approximate size of this message in characters, used to estimate tokens.
     pub(crate) fn char_len(&self) -> usize {
         match self {
-            Self::User(text) => text.as_str().len(),
+            Self::User(message) => message.model_content().len(),
             Self::Assistant {
                 reasoning,
                 text,
@@ -241,9 +298,9 @@ mod tests {
     #[test]
     fn request_history_keeps_reasoning_only_for_the_current_turn() {
         let history = request_history(&[
-            Message::User(UserText::parse("first").unwrap()),
+            Message::User(UserText::parse("first").unwrap().into()),
             assistant("old plan", "one"),
-            Message::User(UserText::parse("second").unwrap()),
+            Message::User(UserText::parse("second").unwrap().into()),
             assistant("new plan", ""),
             Message::Tool {
                 call_id: ToolCallId::new("c1").unwrap(),

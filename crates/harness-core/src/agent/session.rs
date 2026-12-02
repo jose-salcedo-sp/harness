@@ -9,7 +9,7 @@ use futures::{
 
 use super::{AgentEvent, AgentLoop, Effect, Input};
 use crate::{
-    conversation::UserText,
+    conversation::UserMessage,
     model::{ModelInfo, ModelProvider},
     tool::{ToolExecutor, ToolRequest},
 };
@@ -18,7 +18,7 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     /// Send a message and start a turn.
-    Submit(UserText),
+    Submit(UserMessage),
     /// Switch models. Only accepted between turns.
     SelectModel(ModelInfo),
     /// Stop the current turn, dropping any model request or tool run in flight.
@@ -196,11 +196,12 @@ mod tests {
     use super::*;
     use crate::{
         agent::{ToolOutcome, TurnFailure},
-        conversation::Message,
+        conversation::{Message, UserMessage, UserText},
         model::{
             ContextWindow, ModelChunk, ModelError, ModelId, ModelStream, TokenUsage,
             fake::{FakeProvider, FakeReply},
         },
+        skills::Skill,
         tool::{FileWrite, MemoryTools, ToolArguments, ToolCall, ToolCallId, ToolName, WriteKind},
     };
 
@@ -221,7 +222,7 @@ mod tests {
     }
 
     fn submit(text: &str) -> Command {
-        Command::Submit(UserText::parse(text).unwrap())
+        Command::Submit(UserText::parse(text).unwrap().into())
     }
 
     fn run<P: ModelProvider>(provider: P, commands: Vec<Command>) -> Vec<AgentEvent> {
@@ -276,6 +277,31 @@ mod tests {
         assert!(matches!(
             requests[1].messages.last(),
             Some(Message::Tool { content, .. }) if content == "remember the milk"
+        ));
+    }
+
+    #[test]
+    fn invoked_skill_is_injected_into_fake_provider_request() {
+        let provider = Arc::new(FakeProvider::scripted([FakeReply::new().text("reviewed")]));
+        let skill = Skill::parse(
+            "review",
+            "---\nname: review\ndescription: Review code\n---\nCheck error handling.",
+        )
+        .unwrap();
+        let message = UserMessage::new(
+            UserText::parse("Please /review this change").unwrap(),
+            vec![skill],
+        );
+        let events = run(Arc::clone(&provider), vec![Command::Submit(message)]);
+
+        assert_eq!(reply_text(&events), "reviewed");
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(matches!(
+            requests[0].messages.last(),
+            Some(Message::User(message))
+                if message.model_content().contains("<invoked-skill name=\"review\">")
+                    && message.model_content().contains("Check error handling.")
         ));
     }
 

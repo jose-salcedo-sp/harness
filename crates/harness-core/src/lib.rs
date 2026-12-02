@@ -13,25 +13,34 @@
 //! - [`conversation`]: messages exchanged with the model.
 //! - [`files`]: the [`FileIndex`] port, with [`WorkspaceFiles`] and
 //!   [`MemoryFileIndex`], plus `@` mention parsing and fuzzy path matching.
+//! - [`skills`]: the [`SkillIndex`] port, discovery, `/` parsing, and matching.
 
 pub mod agent;
 pub mod conversation;
 pub mod files;
+mod fuzzy;
 pub mod model;
+pub mod skills;
 pub mod tool;
 
 pub use agent::{
     AgentEvent, AgentLoop, Command, Effect, Input, Session, Status, ToolOutcome, TransitionError,
     TurnFailure,
 };
-pub use conversation::{EmptyMessage, EmptyReasoning, Message, Reasoning, SystemPrompt, UserText};
+pub use conversation::{
+    EmptyMessage, EmptyReasoning, Message, Reasoning, SystemPrompt, UserMessage, UserText,
+};
 pub use files::{
-    FileIndex, FileIndexError, FileMatch, FileMention, MemoryFileIndex, MentionEdit,
+    FileIndex, FileIndexError, FileMatch, FileMention, FileToken, MemoryFileIndex, MentionEdit,
     WorkspaceFiles, WorkspacePath, match_files,
 };
 pub use model::{
     CatalogError, ContextUsage, ContextWindow, ModelCatalog, ModelChunk, ModelError, ModelId,
     ModelInfo, ModelProvider, ModelRequest, ModelStream, TokenUsage,
+};
+pub use skills::{
+    InvalidSkillName, MemorySkillIndex, Skill, SkillIndex, SkillIndexError, SkillMatch,
+    SkillMention, SkillName, SkillToken, WorkspaceSkills, match_skills,
 };
 pub use tool::{
     FileWrite, FsTools, MemoryTools, ToolArguments, ToolCall, ToolCallId, ToolError, ToolExecutor,

@@ -8,7 +8,7 @@ use std::{
 
 use futures::{StreamExt as _, channel::mpsc};
 use gpui_kit::{
-    App, AppContext as _, ClickEvent, Context, Entity, FontWeight, HighlightStyle,
+    App, AppContext as _, ClickEvent, Context, Entity, FontWeight, HighlightStyle, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, StyledText, Subscription, Task, WeakEntity,
     Window,
@@ -19,7 +19,8 @@ use gpui_kit::{
         collapsible::Collapsible,
         h_flex,
         input::{
-            Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Textarea, TextareaState,
+            Enter, Escape, IndentInline, InlineToken, InlineTokenContext, InputContent, InputEvent,
+            MoveDown, MoveUp, Textarea, TextareaState,
         },
         list::ListItem,
         message::{Message, MessageAlignment, MessageAvatar, MessageContent},
@@ -36,15 +37,17 @@ use gpui_kit::{
     px,
 };
 use harness_core::{
-    AgentEvent, AgentLoop, Command, ContextUsage, FileIndex, FileMatch, FileMention, FsTools,
-    ModelCatalog, ModelId, ModelInfo, ModelProvider, Session, ToolCall, ToolCallId, ToolOutcome,
-    ToolRequest, TurnFailure, UserText, WorkspacePath, WriteKind, match_files,
+    AgentEvent, AgentLoop, Command, ContextUsage, FileIndex, FileMatch, FileMention, FileToken,
+    FsTools, ModelCatalog, ModelId, ModelInfo, ModelProvider, Session, Skill, SkillIndex,
+    SkillMatch, SkillMention, SkillToken, ToolCall, ToolCallId, ToolOutcome, ToolRequest,
+    TurnFailure, UserMessage, UserText, WorkspacePath, WriteKind, match_files, match_skills,
 };
 
-use crate::file_popup::{FilePopup, Step, Transition};
+use crate::file_popup::{CompletionPopup, FilePopup, SkillPopup, Step, Transition};
 
 /// Most rows the file popup shows.
 const FILE_ROWS: usize = 8;
+const SKILL_ROWS: usize = 8;
 
 const SUGGESTIONS: [&str; 3] = [
     "read Cargo.toml",
@@ -59,6 +62,8 @@ pub(crate) struct Launch {
     pub(crate) tools: FsTools,
     /// Lists the files `@` mentions offer; should share `tools`' root.
     pub(crate) files: Box<dyn FileIndex>,
+    /// Lists the skills `/` invocations offer; should share `tools`' root.
+    pub(crate) skills: Box<dyn SkillIndex>,
     pub(crate) provider_label: String,
 }
 
@@ -162,7 +167,7 @@ impl ThinkingEntry {
 
 #[derive(Debug, Clone)]
 enum Entry {
-    User(SharedString),
+    User(UserMessage),
     Thinking(ThinkingEntry),
     Assistant(String),
     Tool(ToolEntry),
@@ -172,19 +177,19 @@ enum Entry {
 
 /// The workspace file list the popup searches.
 #[derive(Debug, Clone)]
-enum FileList {
+enum IndexedList<T> {
     Unloaded,
     /// A listing is running; `stale` is the previous one, if any, which is
     /// searched in the meantime.
     Loading {
-        stale: Option<Arc<[WorkspacePath]>>,
+        stale: Option<Arc<[T]>>,
     },
-    Ready(Arc<[WorkspacePath]>),
+    Ready(Arc<[T]>),
     Failed(SharedString),
 }
 
-impl FileList {
-    fn paths(&self) -> Option<&Arc<[WorkspacePath]>> {
+impl<T> IndexedList<T> {
+    fn items(&self) -> Option<&Arc<[T]>> {
         match self {
             Self::Loading { stale } => stale.as_ref(),
             Self::Ready(paths) => Some(paths),
@@ -193,7 +198,7 @@ impl FileList {
     }
 
     fn start_loading(&mut self) {
-        let stale = self.paths().cloned();
+        let stale = self.items().cloned();
         *self = Self::Loading { stale };
     }
 }
@@ -243,11 +248,18 @@ pub(crate) struct ChatView {
     scroller: Entity<MessageScrollerState>,
     commands: mpsc::UnboundedSender<Command>,
     file_index: Box<dyn FileIndex>,
-    files: FileList,
+    files: IndexedList<WorkspacePath>,
     file_popup: FilePopup,
+    skill_index: Box<dyn SkillIndex>,
+    skills: IndexedList<Skill>,
+    skill_popup: SkillPopup,
+    selected_files: Vec<WorkspacePath>,
+    selected_skills: Vec<Skill>,
     /// Dropping a task cancels it, so replacing these abandons stale work.
     file_listing: Task<()>,
     file_search: Task<()>,
+    skill_listing: Task<()>,
+    skill_search: Task<()>,
     _subscriptions: Vec<Subscription>,
     _session: Task<()>,
     _events: Task<()>,
@@ -260,6 +272,7 @@ impl ChatView {
             provider,
             tools,
             files,
+            skills,
             provider_label,
         } = launch;
 
@@ -306,7 +319,7 @@ impl ChatView {
             }),
             // Observing, not subscribing: moving the cursor emits no event
             // but can enter or leave an `@` token.
-            cx.observe(&input, |this, _, cx| this.follow_mention(cx)),
+            cx.observe(&input, |this, _, cx| this.follow_completions(cx)),
             cx.subscribe_in(
                 &model_select,
                 window,
@@ -331,10 +344,17 @@ impl ChatView {
             scroller,
             commands,
             file_index: files,
-            files: FileList::Unloaded,
+            files: IndexedList::Unloaded,
             file_popup: FilePopup::Closed,
+            skill_index: skills,
+            skills: IndexedList::Unloaded,
+            skill_popup: SkillPopup::Closed,
+            selected_files: Vec::new(),
+            selected_skills: Vec::new(),
             file_listing: Task::ready(()),
             file_search: Task::ready(()),
+            skill_listing: Task::ready(()),
+            skill_search: Task::ready(()),
             _subscriptions: subscriptions,
             _session: session_task,
             _events: events_task,
@@ -354,10 +374,22 @@ impl ChatView {
         let Ok(text) = UserText::parse(&raw) else {
             return;
         };
+        let invoked = SkillToken::parse(text.as_str())
+            .into_iter()
+            .filter_map(|token| {
+                self.selected_skills
+                    .iter()
+                    .find(|skill| skill.name() == &token.name)
+                    .cloned()
+            })
+            .collect();
+        let message = UserMessage::new(text, invoked);
         self.input
             .update(cx, |state, cx| state.set_value("", window, cx));
+        self.selected_files.clear();
+        self.selected_skills.clear();
         self.turn = Turn::Thinking;
-        self.send(Command::Submit(text));
+        self.send(Command::Submit(message));
         cx.notify();
     }
 
@@ -367,15 +399,24 @@ impl ChatView {
         self.submit(window, cx);
     }
 
-    /// Opens, updates, or closes the file popup to match the `@` token
-    /// under the cursor.
-    fn follow_mention(&mut self, cx: &mut Context<'_, Self>) {
-        let mention = {
+    /// Keeps both completion popups aligned with the token under the cursor.
+    fn follow_completions(&mut self, cx: &mut Context<'_, Self>) {
+        let (file, skill) = {
             let input = self.input.read(cx);
-            FileMention::at_cursor(&input.value(), input.cursor())
+            let value = input.value();
+            let cursor = input.cursor();
+            (
+                FileMention::at_cursor(&value, cursor),
+                SkillMention::at_cursor(&value, cursor),
+            )
         };
-        match self.file_popup.on_mention(mention) {
-            Transition::Unchanged => return,
+        let file_transition = self.file_popup.on_mention(file);
+        let skill_transition = self.skill_popup.on_mention(skill);
+        if file_transition == Transition::Unchanged && skill_transition == Transition::Unchanged {
+            return;
+        }
+        match file_transition {
+            Transition::Unchanged => {}
             Transition::Opened => {
                 self.list_files(cx);
                 self.search_files(cx);
@@ -383,13 +424,22 @@ impl ChatView {
             Transition::Requeried => self.search_files(cx),
             Transition::Closed => self.file_search = Task::ready(()),
         }
+        match skill_transition {
+            Transition::Unchanged => {}
+            Transition::Opened => {
+                self.list_skills(cx);
+                self.search_skills(cx);
+            }
+            Transition::Requeried => self.search_skills(cx),
+            Transition::Closed => self.skill_search = Task::ready(()),
+        }
         cx.notify();
     }
 
     /// Re-lists the workspace in the background, so files created since the
     /// last mention show up.
     fn list_files(&mut self, cx: &mut Context<'_, Self>) {
-        if matches!(self.files, FileList::Loading { .. }) {
+        if matches!(self.files, IndexedList::Loading { .. }) {
             return;
         }
         self.files.start_loading();
@@ -399,8 +449,8 @@ impl ChatView {
             // An error means the view is gone, and nobody needs the files.
             let _ = this.update(cx, |view, cx| {
                 view.files = match result {
-                    Ok(paths) => FileList::Ready(paths.into()),
-                    Err(error) => FileList::Failed(error_chain(&error).into()),
+                    Ok(paths) => IndexedList::Ready(paths.into()),
+                    Err(error) => IndexedList::Failed(error_chain(&error).into()),
                 };
                 view.search_files(cx);
                 cx.notify();
@@ -410,7 +460,7 @@ impl ChatView {
 
     /// Ranks the file list against the popup's query in the background.
     fn search_files(&mut self, cx: &mut Context<'_, Self>) {
-        let (Some(query), Some(paths)) = (self.file_popup.query(), self.files.paths()) else {
+        let (Some(query), Some(paths)) = (self.file_popup.query(), self.files.items()) else {
             return;
         };
         let query = query.to_owned();
@@ -431,16 +481,99 @@ impl ChatView {
         });
     }
 
+    fn list_skills(&mut self, cx: &mut Context<'_, Self>) {
+        if matches!(self.skills, IndexedList::Loading { .. }) {
+            return;
+        }
+        self.skills.start_loading();
+        let listing = self.skill_index.skills();
+        self.skill_listing = cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(listing).await;
+            let _ = this.update(cx, |view, cx| {
+                view.skills = match result {
+                    Ok(skills) => IndexedList::Ready(skills.into()),
+                    Err(error) => IndexedList::Failed(error_chain(&error).into()),
+                };
+                view.search_skills(cx);
+                cx.notify();
+            });
+        });
+    }
+
+    fn search_skills(&mut self, cx: &mut Context<'_, Self>) {
+        let (Some(query), Some(skills)) = (self.skill_popup.query(), self.skills.items()) else {
+            return;
+        };
+        let query = query.to_owned();
+        let skills = Arc::clone(skills);
+        self.skill_search = cx.spawn(async move |this, cx| {
+            let ranking = {
+                let query = query.clone();
+                cx.background_executor()
+                    .spawn(async move { match_skills(&skills, &query, SKILL_ROWS) })
+            };
+            let found = ranking.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.skill_popup.on_matches(&query, found) {
+                    cx.notify();
+                }
+            });
+        });
+    }
+
     /// Replaces the `@` token with the file at row `ix`, or the highlighted
     /// row.
     fn accept_file(&mut self, ix: Option<usize>, window: &mut Window, cx: &mut Context<'_, Self>) {
         let Some(edit) = self.file_popup.accept(ix) else {
             return;
         };
+        if let Some(token) = edit.text.trim().strip_prefix('@')
+            && let Ok(path) = WorkspacePath::new(token)
+            && !self.selected_files.contains(&path)
+        {
+            self.selected_files.push(path);
+        }
         self.file_search = Task::ready(());
+        let cursor = edit.range.start + edit.text.len();
+        let mut value = self.input.read(cx).value().to_string();
+        value.replace_range(edit.range, &edit.text);
+        let content = composer_content(value, &self.selected_skills, &self.selected_files);
         self.input.update(cx, |state, cx| {
-            state.set_selected_range(edit.range, cx);
-            state.replace(edit.text, window, cx);
+            state.set_value(content, window, cx);
+            state.set_selected_range(cursor..cursor, cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn accept_skill(&mut self, ix: Option<usize>, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let selected = match &self.skill_popup {
+            CompletionPopup::Open {
+                matches, selected, ..
+            } => matches
+                .get(ix.unwrap_or(*selected))
+                .map(|found| found.skill().clone()),
+            CompletionPopup::Closed | CompletionPopup::Dismissed { .. } => None,
+        };
+        let Some(edit) = self.skill_popup.accept(ix) else {
+            return;
+        };
+        if let Some(skill) = selected
+            && !self
+                .selected_skills
+                .iter()
+                .any(|existing| existing.name() == skill.name())
+        {
+            self.selected_skills.push(skill);
+        }
+        self.skill_search = Task::ready(());
+        let cursor = edit.range.start + edit.text.len();
+        let mut value = self.input.read(cx).value().to_string();
+        value.replace_range(edit.range, &edit.text);
+        let content = composer_content(value, &self.selected_skills, &self.selected_files);
+        self.input.update(cx, |state, cx| {
+            state.set_value(content, window, cx);
+            state.set_selected_range(cursor..cursor, cx);
             state.focus(window, cx);
         });
         cx.notify();
@@ -455,7 +588,7 @@ impl ChatView {
     }
 
     fn step_file(&mut self, step: Step, cx: &mut Context<'_, Self>) {
-        if self.file_popup.step(step) {
+        if self.file_popup.step(step) || self.skill_popup.step(step) {
             cx.stop_propagation();
             cx.notify();
         }
@@ -472,16 +605,20 @@ impl ChatView {
     }
 
     fn accept_highlighted(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        if self.file_popup.has_matches() {
+        if self.skill_popup.has_matches() {
+            cx.stop_propagation();
+            self.accept_skill(None, window, cx);
+        } else if self.file_popup.has_matches() {
             cx.stop_propagation();
             self.accept_file(None, window, cx);
         }
     }
 
     fn on_escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<'_, Self>) {
-        if self.file_popup.dismiss() {
+        if self.file_popup.dismiss() || self.skill_popup.dismiss() {
             cx.stop_propagation();
             self.file_search = Task::ready(());
+            self.skill_search = Task::ready(());
             cx.notify();
         }
     }
@@ -499,9 +636,8 @@ impl ChatView {
 
     fn apply(&mut self, event: AgentEvent, cx: &mut Context<'_, Self>) {
         match event {
-            AgentEvent::UserMessage(text) => {
-                self.entries
-                    .push(Entry::User(text.as_str().to_owned().into()));
+            AgentEvent::UserMessage(message) => {
+                self.entries.push(Entry::User(message));
                 self.turn = Turn::Thinking;
             }
             AgentEvent::ReasoningDelta(delta) => {
@@ -617,11 +753,7 @@ impl ChatView {
 
     fn render_row(&self, ix: usize, view: &WeakEntity<Self>, cx: &App) -> gpui_kit::AnyElement {
         match self.entries.get(ix) {
-            Some(Entry::User(text)) => Message::new()
-                .id(("user", ix))
-                .alignment(MessageAlignment::End)
-                .content(MessageContent::new().bubble(Bubble::new().child(text.clone())))
-                .into_any_element(),
+            Some(Entry::User(message)) => render_user(ix, message, cx),
             Some(Entry::Thinking(thinking)) => render_thinking(ix, thinking, view.clone(), cx),
             Some(Entry::Assistant(text)) => Message::new()
                 .id(("assistant", ix))
@@ -809,10 +941,10 @@ impl ChatView {
                 .tooltip("Send")
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
         };
-        let hint = if self.file_popup.is_open() {
+        let hint = if self.file_popup.is_open() || self.skill_popup.is_open() {
             "↑↓ to choose · Enter or Tab to insert · Esc to dismiss"
         } else {
-            "Enter to send · Shift+Enter for a new line · @ to mention a file"
+            "Enter to send · Shift+Enter for a new line · @ file · / skill"
         };
         div().w_full().px_5().pb_5().pt_2().child(
             v_flex()
@@ -835,7 +967,11 @@ impl ChatView {
                 .capture_action(cx.listener(Self::on_enter))
                 .capture_action(cx.listener(Self::on_tab))
                 .capture_action(cx.listener(Self::on_escape))
-                .child(Textarea::new(&self.input).appearance(false))
+                .child(
+                    Textarea::new(&self.input)
+                        .appearance(false)
+                        .token(render_composer_token),
+                )
                 .child(
                     h_flex()
                         .justify_between()
@@ -847,7 +983,8 @@ impl ChatView {
                         )
                         .child(action),
                 )
-                .children(self.render_file_popup(cx)),
+                .children(self.render_file_popup(cx))
+                .children(self.render_skill_popup(cx)),
         )
     }
 
@@ -898,22 +1035,102 @@ impl ChatView {
         )
     }
 
-    /// The row shown in place of matches: still listing, failed, or empty.
-    fn render_file_status(&self, query: &str, cx: &App) -> gpui_kit::AnyElement {
+    fn render_skill_popup(&self, cx: &mut Context<'_, Self>) -> Option<impl IntoElement> {
+        let SkillPopup::Open {
+            mention,
+            matches,
+            selected,
+        } = &self.skill_popup
+        else {
+            return None;
+        };
+        let rows = if matches.is_empty() {
+            vec![self.render_skill_status(mention.query(), cx)]
+        } else {
+            matches
+                .iter()
+                .enumerate()
+                .map(|(ix, found)| render_skill_row(ix, found, ix == *selected, cx))
+                .collect()
+        };
+        Some(
+            div()
+                .absolute()
+                .bottom_full()
+                .left_0()
+                .right_0()
+                .mb_2()
+                .child(
+                    v_flex()
+                        .id("skill-popup")
+                        .occlude()
+                        .popover_style(cx)
+                        .p_1()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Workspace skills"),
+                        )
+                        .children(rows),
+                ),
+        )
+    }
+
+    fn render_skill_status(&self, query: &str, cx: &App) -> gpui_kit::AnyElement {
         let theme = cx.theme();
-        let (icon, text): (gpui_kit::AnyElement, SharedString) = match &self.files {
-            FileList::Unloaded | FileList::Loading { stale: None } => (
+        let (icon, text): (gpui_kit::AnyElement, SharedString) = match &self.skills {
+            IndexedList::Unloaded | IndexedList::Loading { stale: None } => (
                 Spinner::new().xsmall().into_any_element(),
-                "Indexing workspace…".into(),
+                "Discovering skills…".into(),
             ),
-            FileList::Failed(message) => (
+            IndexedList::Failed(message) => (
                 Icon::new(IconName::CircleAlert)
                     .xsmall()
                     .text_color(theme.danger)
                     .into_any_element(),
                 message.clone(),
             ),
-            FileList::Loading { stale: Some(_) } | FileList::Ready(_) => (
+            IndexedList::Loading { stale: Some(_) } | IndexedList::Ready(_) => (
+                Icon::new(IconName::BookOpen).xsmall().into_any_element(),
+                if query.is_empty() {
+                    "No workspace skills found".into()
+                } else {
+                    format!("No skills match “{query}”").into()
+                },
+            ),
+        };
+        h_flex()
+            .gap_2()
+            .px_2()
+            .py_1p5()
+            .text_sm()
+            .text_color(theme.muted_foreground)
+            .child(icon)
+            .child(text)
+            .into_any_element()
+    }
+
+    /// The row shown in place of matches: still listing, failed, or empty.
+    fn render_file_status(&self, query: &str, cx: &App) -> gpui_kit::AnyElement {
+        let theme = cx.theme();
+        let (icon, text): (gpui_kit::AnyElement, SharedString) = match &self.files {
+            IndexedList::Unloaded | IndexedList::Loading { stale: None } => (
+                Spinner::new().xsmall().into_any_element(),
+                "Indexing workspace…".into(),
+            ),
+            IndexedList::Failed(message) => (
+                Icon::new(IconName::CircleAlert)
+                    .xsmall()
+                    .text_color(theme.danger)
+                    .into_any_element(),
+                message.clone(),
+            ),
+            IndexedList::Loading { stale: Some(_) } | IndexedList::Ready(_) => (
                 Icon::new(IconName::File).xsmall().into_any_element(),
                 if query.is_empty() {
                     "No files in the workspace".into()
@@ -983,6 +1200,144 @@ fn bot_avatar(cx: &App) -> impl IntoElement {
                 .small()
                 .text_color(theme.primary_foreground),
         )
+}
+
+fn token_chip(text: String, icon: IconName, color: Hsla) -> impl IntoElement {
+    h_flex()
+        .gap_1()
+        .px_1p5()
+        .py_0p5()
+        .rounded_md()
+        .border_1()
+        .border_color(color.opacity(0.55))
+        .bg(color.opacity(0.12))
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(color)
+        .child(Icon::new(icon).xsmall())
+        .child(text)
+}
+
+fn render_composer_token(
+    context: &InlineTokenContext,
+    _: &mut Window,
+    cx: &mut App,
+) -> gpui_kit::AnyElement {
+    let skill = context.token().id().as_ref().starts_with("skill:");
+    token_chip(
+        context.token().label().to_string(),
+        if skill {
+            IconName::BookOpen
+        } else {
+            IconName::File
+        },
+        if skill {
+            cx.theme().magenta
+        } else {
+            cx.theme().cyan
+        },
+    )
+    .into_any_element()
+}
+
+fn composer_content(
+    text: String,
+    selected_skills: &[Skill],
+    selected_files: &[WorkspacePath],
+) -> InputContent {
+    let skill_tokens = SkillToken::parse(&text)
+        .into_iter()
+        .filter(|token| {
+            selected_skills
+                .iter()
+                .any(|skill| skill.name() == &token.name)
+        })
+        .map(|token| {
+            let token_text = format!("/{}", token.name);
+            (
+                token.range,
+                InlineToken::new(format!("skill:{}", token.name), token_text.clone())
+                    .with_label(token_text),
+            )
+        });
+    let file_tokens = FileToken::parse(&text)
+        .into_iter()
+        .filter(|token| selected_files.contains(&token.path))
+        .map(|token| {
+            let token_text = format!("@{}", token.path);
+            (
+                token.range,
+                InlineToken::new(format!("file:{}", token.path), token_text.clone())
+                    .with_label(token_text),
+            )
+        });
+    let attached = skill_tokens.chain(file_tokens).try_fold(
+        InputContent::new(text.clone()),
+        |content, (range, token)| content.with_token(range, token),
+    );
+    attached.unwrap_or_else(|_| InputContent::new(text))
+}
+
+fn render_user(ix: usize, message: &UserMessage, cx: &App) -> gpui_kit::AnyElement {
+    let theme = cx.theme();
+    let text = message.text().as_str();
+    let skill_tokens: Vec<_> = SkillToken::parse(text)
+        .into_iter()
+        .filter(|token| {
+            message
+                .skills()
+                .iter()
+                .any(|skill| skill.name() == &token.name)
+        })
+        .collect();
+    let file_tokens = FileToken::parse(text);
+    let mut highlights: Vec<_> = skill_tokens
+        .iter()
+        .map(|token| {
+            (
+                token.range.clone(),
+                HighlightStyle {
+                    color: Some(theme.magenta),
+                    font_weight: Some(FontWeight::SEMIBOLD),
+                    ..HighlightStyle::default()
+                },
+            )
+        })
+        .chain(file_tokens.iter().map(|token| {
+            (
+                token.range.clone(),
+                HighlightStyle {
+                    color: Some(theme.cyan),
+                    font_weight: Some(FontWeight::SEMIBOLD),
+                    ..HighlightStyle::default()
+                },
+            )
+        }))
+        .collect();
+    highlights.sort_by_key(|(range, _)| range.start);
+    let skill_chips = skill_tokens.into_iter().map(|token| {
+        token_chip(
+            format!("/{}", token.name),
+            IconName::BookOpen,
+            theme.magenta,
+        )
+        .into_any_element()
+    });
+    let file_chips = file_tokens.into_iter().map(|token| {
+        token_chip(format!("@{}", token.path), IconName::File, theme.cyan).into_any_element()
+    });
+    let chips: Vec<_> = skill_chips.chain(file_chips).collect();
+    let contents = v_flex()
+        .gap_1p5()
+        .when(!chips.is_empty(), |this| {
+            this.child(h_flex().flex_wrap().justify_end().gap_1().children(chips))
+        })
+        .child(StyledText::new(text.to_owned()).with_highlights(highlights));
+    Message::new()
+        .id(("user", ix))
+        .alignment(MessageAlignment::End)
+        .content(MessageContent::new().bubble(Bubble::new().child(contents)))
+        .into_any_element()
 }
 
 fn render_tool(ix: usize, tool: &ToolEntry, cx: &App) -> gpui_kit::AnyElement {
@@ -1148,6 +1503,60 @@ fn render_file_row(
                     div()
                         .font_family(theme.mono_font_family.clone())
                         .child(StyledText::new(path.to_owned()).with_highlights(highlights)),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_skill_row(
+    ix: usize,
+    found: &SkillMatch,
+    selected: bool,
+    cx: &mut Context<'_, ChatView>,
+) -> gpui_kit::AnyElement {
+    let theme = cx.theme();
+    let name = found.skill().name().as_str();
+    let highlight = HighlightStyle {
+        color: Some(theme.magenta),
+        font_weight: Some(FontWeight::SEMIBOLD),
+        ..HighlightStyle::default()
+    };
+    let highlights = found
+        .highlights()
+        .iter()
+        .map(|range| (range.clone(), highlight));
+    ListItem::new(("skill", ix))
+        .selected(selected)
+        .accessibility_label(format!("{name}: {}", found.skill().description()))
+        .px_2()
+        .py_1()
+        .rounded(theme.radius)
+        .text_sm()
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.accept_skill(Some(ix), window, cx);
+        }))
+        .on_mouse_enter(cx.listener(move |this, _, _, cx| {
+            if this.skill_popup.hover(ix) {
+                cx.notify();
+            }
+        }))
+        .child(
+            h_flex()
+                .gap_2()
+                .child(
+                    Icon::new(IconName::BookOpen)
+                        .xsmall()
+                        .text_color(theme.magenta),
+                )
+                .child(
+                    v_flex()
+                        .child(StyledText::new(name.to_owned()).with_highlights(highlights))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(found.skill().description().to_owned()),
+                        ),
                 ),
         )
         .into_any_element()
@@ -1354,5 +1763,15 @@ mod tests {
                 summary: "updated · 1.5 KB".to_owned()
             }
         );
+    }
+
+    #[test]
+    fn composer_mentions_are_atomic_inline_tokens() {
+        let skill = Skill::parse("review", "# review\nReview code.").unwrap();
+        let file = WorkspacePath::new("src/lib.rs").unwrap();
+        let content = composer_content("Use /review on @src/lib.rs".to_owned(), &[skill], &[file]);
+        assert_eq!(content.tokens().len(), 2);
+        assert_eq!(content.tokens()[0].token().id().as_ref(), "skill:review");
+        assert_eq!(content.tokens()[1].token().id().as_ref(), "file:src/lib.rs");
     }
 }

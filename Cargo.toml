@@ -19,6 +19,7 @@ ignore = "0.4.35"
 nucleo-matcher = "0.3.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yml = "0.0.13"
 thiserror = "2"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 

@@ -1,13 +1,9 @@
-//! Fuzzy ranking of workspace paths, built on `nucleo-matcher`.
+//! Fuzzy ranking of workspace paths.
 
-use std::{cmp::Reverse, ops::Range};
-
-use nucleo_matcher::{
-    Config, Matcher, Utf32Str,
-    pattern::{Atom, AtomKind, CaseMatching, Normalization},
-};
+use std::ops::Range;
 
 use super::WorkspacePath;
+use crate::fuzzy;
 
 /// One path that matched a query, with the bytes that matched.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -66,74 +62,16 @@ pub fn match_files(files: &[WorkspacePath], query: &str, limit: usize) -> Vec<Fi
             .collect();
     }
 
-    let atom = Atom::new(
-        query,
-        CaseMatching::Smart,
-        Normalization::Smart,
-        AtomKind::Fuzzy,
-        false,
-    );
-    let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
-    let mut chars = Vec::new();
-    let mut scored: Vec<(u16, &WorkspacePath)> = files
-        .iter()
-        .filter_map(|path| {
-            let score = atom.score(haystack(path.as_str(), &mut chars), &mut matcher)?;
-            Some((score, path))
-        })
-        .collect();
-    scored.sort_by_key(|&(score, path)| (Reverse(score), path.as_str().len(), path));
-    scored.truncate(limit);
-
-    let mut indices = Vec::new();
-    scored
+    let texts: Vec<_> = files.iter().map(WorkspacePath::as_str).collect();
+    fuzzy::matches(&texts, query, limit)
         .into_iter()
-        .map(|(_, path)| {
-            indices.clear();
-            atom.indices(
-                haystack(path.as_str(), &mut chars),
-                &mut matcher,
-                &mut indices,
-            );
-            FileMatch {
-                path: path.clone(),
-                highlights: byte_ranges(path.as_str(), &mut indices),
-            }
+        .filter_map(|(index, highlights)| {
+            files
+                .get(index)
+                .cloned()
+                .map(|path| FileMatch { path, highlights })
         })
         .collect()
-}
-
-/// Views `text` as one matcher unit per `char`, so match indices are char
-/// indices. `Utf32Str::new` would group graphemes instead, which would not
-/// map back to byte offsets one to one.
-fn haystack<'a>(text: &'a str, chars: &'a mut Vec<char>) -> Utf32Str<'a> {
-    if text.is_ascii() {
-        Utf32Str::Ascii(text.as_bytes())
-    } else {
-        chars.clear();
-        chars.extend(text.chars());
-        Utf32Str::Unicode(chars)
-    }
-}
-
-/// Converts matched char indices into merged byte ranges of `text`.
-fn byte_ranges(text: &str, indices: &mut [u32]) -> Vec<Range<usize>> {
-    indices.sort_unstable();
-    let mut wanted = indices.iter().peekable();
-    let mut ranges: Vec<Range<usize>> = Vec::new();
-    for (char_index, (start, ch)) in text.char_indices().enumerate() {
-        let Some(&&next) = wanted.peek() else { break };
-        if usize::try_from(next).ok() != Some(char_index) {
-            continue;
-        }
-        while wanted.next_if_eq(&&next).is_some() {}
-        let end = start + ch.len_utf8();
-        match ranges.last_mut() {
-            Some(last) if last.end == start => last.end = end,
-            Some(_) | None => ranges.push(start..end),
-        }
-    }
-    ranges
 }
 
 #[cfg(test)]
